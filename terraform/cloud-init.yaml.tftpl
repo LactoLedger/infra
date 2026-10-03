@@ -24,13 +24,29 @@ packages:
 # ---------------------------------------------------------------------
 # Users
 # ---------------------------------------------------------------------
-# Two users, per C8 (least privilege):
-#   - the provisioning admin user (created by azurerm_linux_virtual_machine
-#     itself, via admin_username/admin_ssh_key — NOT duplicated here)
+# BUGFIX (found during first real deploy, 2026-10-03): cloud-init's
+# `users:` module, once present at all, REPLACES the datasource's
+# default user-creation behavior unless the literal string "default" is
+# included as one of the list entries. Azure's admin_username/
+# admin_ssh_key (set on azurerm_linux_virtual_machine in vm.tf) is
+# provisioned through that same default-user mechanism — so an earlier
+# version of this file, which listed only `deploy` here, silently
+# prevented the `azureuser` admin account from being created at all.
+# Symptom observed: VM boots, cloud-init reports `status: done`, SSH as
+# azureuser fails with "Permission denied (publickey)" with no further
+# detail, and `/home/azureuser` does not exist. Confirmed and worked
+# around live via `az vm run-command` (manually creating the account);
+# this fix makes that workaround unnecessary on a fresh deploy.
+#
+# Two users are provisioned here, per C8 (least privilege):
+#   - `default` — the admin_username/admin_ssh_key account
+#     (azureuser), via Azure's normal provisioning, now correctly left
+#     enabled by including this entry.
 #   - `deploy`: a restricted user for the GitHub Actions deploy pipeline,
 #     limited to what it needs (docker group, no sudo) so a compromised
 #     deploy key cannot become root.
 users:
+  - default
   - name: deploy
     groups: [docker]
     shell: /bin/bash
