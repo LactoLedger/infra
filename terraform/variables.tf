@@ -103,8 +103,8 @@ variable "github_actions_deploy_cidr_placeholder" {
     variable exists only so the design decision is documented next to
     the other network variables; it is not consumed by any resource.
   EOT
-  type    = string
-  default = "managed-by-cicd-workflow-not-terraform"
+  type        = string
+  default     = "managed-by-cicd-workflow-not-terraform"
 }
 
 variable "public_ip_allocation_method" {
@@ -144,8 +144,8 @@ variable "dns_hostname" {
     for it at time of writing) — this is a manual one-time step,
     documented in docs/RUNBOOK.md.
   EOT
-  type    = string
-  default = "lactoledger-project.duckdns.org"
+  type        = string
+  default     = "lactoledger-project.duckdns.org"
 }
 
 # ---------------------------------------------------------------------------
