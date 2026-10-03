@@ -1,0 +1,26 @@
+# terraform.tfvars.example
+#
+# Copy this file to terraform.tfvars and fill in the two values that have
+# no safe default. NEVER commit the real terraform.tfvars — it is already
+# excluded in .gitignore, but double-check before your first `git add`.
+#
+#   cp terraform.tfvars.example terraform.tfvars
+#   # then edit terraform.tfvars
+
+# Your public IP in CIDR form, from `curl ifconfig.me`. Confirmed value
+# at time of writing: 103.21.164.53/32
+admin_source_ip = "103.21.164.53/32"
+
+# Your SSH PUBLIC key (the .pub file contents), one line. Confirmed value
+# at time of writing:
+ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINcGxcVe5OyOJXWm0FamoK6j5nftyCSDKFAwf+asw2lz lactoledger-vm"
+
+# Everything below has a sensible default in variables.tf and does not
+# need to be repeated here unless you want to override it. Uncomment to
+# change:
+
+# location                     = "centralindia"
+# vm_size                      = "Standard_B2ats_v2"
+# os_disk_storage_account_type = "Standard_LRS"
+# dns_hostname                 = "lactoledger-project.duckdns.org"
+# admin_username                = "azureuser"
