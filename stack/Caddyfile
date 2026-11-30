@@ -1,0 +1,20 @@
+# LactoLedger web tier. Mounted over the image's default /etc/caddy/Caddyfile.
+#
+# The backend emits its own security headers (including HSTS). Caddy must
+# NOT add, set or remove headers on /api responses, so there is deliberately
+# no `header` directive here. The static-app headers come from the snippet
+# shipped in the web image.
+import /etc/caddy/lactoledger-web.caddy
+
+{$SITE_ADDRESS} {
+	handle /api/* {
+		request_body {
+			max_size {$MAX_BODY_BYTES}
+		}
+		reverse_proxy backend:8080
+	}
+
+	handle {
+		import lactoledger_web
+	}
+}
