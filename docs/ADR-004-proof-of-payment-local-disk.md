@@ -24,7 +24,9 @@ VM's OS disk — a directory that is:
   this path in the Caddyfile; files are only reachable through an
   authenticated backend endpoint that must check Collection Center
   ownership before returning a file (Invariant 8 / inquiry isolation).
-- **`chmod 700`, root-owned** at the OS level.
+- **`chmod 700`, owned by UID/GID 10001** (the backend container's user,
+  which must write there) at the OS level; not root-owned, and not
+  readable by other host users.
 - **Application-encrypted before write**, not merely relying on disk
   encryption, since Azure disk-level encryption defaults were not
   verified for this subscription at time of writing (flagged, not
