@@ -1,0 +1,99 @@
+# LactoLedger stack: single VM (ADR-002). Memory limits are load-bearing:
+# the VM has ~1 GiB RAM plus swap (T4 soak test validates them).
+# Interpolated values come from compose.env, written by lactoledger-deploy
+# (or by local-test.sh). Secrets live only in the env_file files.
+name: lactoledger
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    # No ports: reachable only on the internal Docker network.
+    env_file:
+      - ${ENV_DIR:?ENV_DIR must be set}/db.env
+    command:
+      - --innodb-buffer-pool-size=128M
+      - --max-connections=50
+      - --performance-schema=OFF
+    volumes:
+      - mysql-data:/var/lib/mysql
+    deploy:
+      resources:
+        limits:
+          memory: 300M
+    # TCP on 127.0.0.1: the temporary init server only listens on the socket,
+    # so this is not healthy until the real server is up.
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h 127.0.0.1 -u root --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+    logging: *logging
+
+  backend:
+    image: ${BACKEND_IMAGE:?BACKEND_IMAGE must be set}
+    restart: unless-stopped
+    env_file:
+      - ${ENV_DIR:?ENV_DIR must be set}/backend.env
+    # Single source for these values (lactoledger-deploy refuses them in backend.env).
+    environment:
+      DB_URL: jdbc:mysql://mysql:3306/lactoledger?sslMode=REQUIRED
+      PROOF_STORAGE_DIR: /app/proofs
+      SERVER_PORT: "8080"
+      CORS_ORIGIN: ${PUBLIC_ORIGIN:?PUBLIC_ORIGIN must be set}
+      HSTS_MAX_AGE_SECONDS: ${HSTS_MAX_AGE_SECONDS:?HSTS_MAX_AGE_SECONDS must be set}
+      JAVA_TOOL_OPTIONS: "-Xmx256m -Xms128m"
+    volumes:
+      - ${PROOFS_SOURCE:-/opt/lactoledger/proofs}:/app/proofs
+    depends_on:
+      mysql:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 400M
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 180s
+    logging: *logging
+
+  web:
+    image: ${FRONTEND_IMAGE:?FRONTEND_IMAGE must be set}
+    restart: unless-stopped
+    # The image's own HEALTHCHECK (Caddy admin API) is kept.
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?SITE_ADDRESS must be set}
+      MAX_BODY_BYTES: ${MAX_BODY_BYTES:?MAX_BODY_BYTES must be set}
+      HSTS_MAX_AGE_SECONDS: ${HSTS_MAX_AGE_SECONDS:?HSTS_MAX_AGE_SECONDS must be set}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    logging: *logging
+
+volumes:
+  mysql-data:
+  caddy-data:
+  caddy-config:
+  # Only used by local-test.sh (PROOFS_SOURCE=proofs-test).
+  proofs-test:

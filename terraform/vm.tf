@@ -5,6 +5,34 @@
 # ("single VM, no managed services, no HA — explicitly accepted
 # trade-off for a solo-developer academic pilot").
 
+locals {
+  # Files from ../stack/ are embedded base64 so they stay byte-exact.
+  cloud_init = templatefile("${path.module}/cloud-init.yaml.tftpl", {
+    swap_size_mb            = var.swap_size_mb
+    swappiness              = var.swappiness
+    timezone                = var.timezone
+    dns_hostname            = var.dns_hostname
+    image_prefix            = var.image_prefix
+    deploy_ssh_public_key   = var.deploy_ssh_public_key
+    stack_compose_b64       = filebase64("${path.module}/../stack/docker-compose.yml")
+    stack_caddyfile_b64     = filebase64("${path.module}/../stack/Caddyfile")
+    stack_env_example_b64   = filebase64("${path.module}/../stack/stack.env.example")
+    backend_env_example_b64 = filebase64("${path.module}/../stack/backend.env.example")
+    db_env_example_b64      = filebase64("${path.module}/../stack/db.env.example")
+    deploy_script_b64       = filebase64("${path.module}/../stack/lactoledger-deploy")
+  })
+}
+
+# Azure custom data is limited to 64 KB. Fail at plan time, not at boot.
+resource "terraform_data" "custom_data_size_guard" {
+  lifecycle {
+    precondition {
+      condition     = length(base64encode(local.cloud_init)) <= 65535
+      error_message = "cloud-init custom data exceeds Azure's 64 KB limit; shrink the files in stack/."
+    }
+  }
+}
+
 resource "azurerm_linux_virtual_machine" "app" {
   name                = "${var.name_prefix}-${var.environment}-vm"
   resource_group_name = azurerm_resource_group.main.name
@@ -39,13 +67,9 @@ resource "azurerm_linux_virtual_machine" "app" {
     version   = "latest"
   }
 
-  custom_data = base64encode(templatefile("${path.module}/cloud-init.yaml.tftpl", {
-    swap_size_mb          = var.swap_size_mb
-    swappiness            = var.swappiness
-    timezone              = var.timezone
-    dns_hostname          = var.dns_hostname
-    backend_internal_port = var.backend_internal_port
-  }))
+  custom_data = base64encode(local.cloud_init)
+
+  depends_on = [terraform_data.custom_data_size_guard]
 
   tags = {
     project     = "LactoLedger"

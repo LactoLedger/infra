@@ -15,6 +15,11 @@ admin_source_ip = "103.21.164.53/32"
 # at time of writing:
 ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINcGxcVe5OyOJXWm0FamoK6j5nftyCSDKFAwf+asw2lz lactoledger-vm"
 
+# Your DEPLOY public key (restricted user; generated on your machine, see
+# docs/RUNBOOK.md section 4). Replace this placeholder: it fails validation
+# until you do.
+deploy_ssh_public_key = "ssh-ed25519 REPLACE_WITH_DEPLOY_PUBLIC_KEY lactoledger-deploy"
+
 # Everything below has a sensible default in variables.tf and does not
 # need to be repeated here unless you want to override it. Uncomment to
 # change:
@@ -24,3 +29,4 @@ ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINcGxcVe5OyOJXWm0FamoK6j5n
 # os_disk_storage_account_type = "Standard_LRS"
 # dns_hostname                 = "lactoledger-project.duckdns.org"
 # admin_username                = "azureuser"
+# image_prefix                 = "ghcr.io/lactoledger"

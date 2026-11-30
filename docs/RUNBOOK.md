@@ -46,55 +46,59 @@ to work.
 
 ## 3. First SSH connection and secrets
 
+Secrets are **never** typed or stored on the VM by Terraform or
+cloud-init. They live in files on your own machine and are streamed to
+the deploy script (§6). First confirm provisioning finished:
+
 ```bash
 ssh azureuser@<public_ip_address>
+cloud-init status --wait
+cat /opt/lactoledger/stack.env     # non-secret; hostname and image prefix
 ```
 
-(Or use the exact `ssh_command` output value.)
+Then, on your machine, copy `stack/backend.env.example` and
+`stack/db.env.example` to a private folder (outside the repo) and fill in
+every `CHANGE_ME`:
+- `MYSQL_ROOT_PASSWORD`, `MYSQL_PASSWORD` (= `DB_PASSWORD`),
+  `JWT_SECRET`: `openssl rand -base64 32` or longer
+- `BANK_ACCOUNT_ENCRYPTION_KEY`, `PII_ENCRYPTION_KEY`,
+  `PII_BLIND_INDEX_KEY`, `PROOF_ENCRYPTION_KEY`: each its own
+  `openssl rand -base64 32`. Keep a safe offline copy; losing or changing
+  one makes the data it protects unreadable
+- `TEXTIT_API_KEY`: from your TextIt account
+- pricing values: illustrative only until real DAPH data arrives
+  (TBD-02/04)
+- `JWT_EXPIRY_MINUTES`: TBD-06 is still open. Leave the line out unless
+  you deliberately choose a value (never leave it blank)
 
-Once connected:
-
-```bash
-sudo nano /opt/lactoledger/.env
-```
-
-Fill in every `CHANGE_ME` value:
-- `MYSQL_ROOT_PASSWORD`, `MYSQL_PASSWORD` — generate strong random
-  values, e.g. `openssl rand -base64 32`
-- `JWT_SECRET` — likewise, a long random value
-- `JWT_EXPIRY_MINUTES` — TBD-06 is still open (SRS Appendix G); pick a
-  reasonable placeholder (e.g. 60) and remember this is a flagged
-  assumption, not a resolved decision
-- `NOTIFYLK_USER_ID`, `NOTIFYLK_API_KEY`, `NOTIFYLK_SENDER_ID` — from
-  your Notify.lk account
-- `PRICING_BASE_RATE`, `PRICING_TIER_CONFIG` — illustrative values only
-  until real DAPH data arrives (TBD-02/04); never hardcode these in
-  application code, only here
-
-**Never commit this file. Never paste its real contents into chat, a
+**Never commit these files. Never paste real contents into chat, a
 commit, or an issue.**
 
-## 4. GitHub Actions deploy key (once, before first CI/CD deploy)
+## 4. Deploy key (once, before the first deploy)
 
-On the VM, as the admin user:
-
-```bash
-sudo -u deploy ssh-keygen -t ed25519 -f /home/deploy/.ssh/id_ed25519 -N ""
-sudo cat /home/deploy/.ssh/id_ed25519.pub
-```
-
-Add the printed public key to `/home/deploy/.ssh/authorized_keys`
-(replacing the `REPLACE_WITH_DEPLOY_PUBLIC_KEY_AFTER_CI_SETUP`
-placeholder cloud-init left there):
+The deploy key pair is generated on **your machine**, never on the VM:
 
 ```bash
-sudo nano /home/deploy/.ssh/authorized_keys
+ssh-keygen -t ed25519 -f ~/.ssh/lactoledger_deploy -C lactoledger-deploy
 ```
 
-Then copy the **private** key (`id_ed25519`, no `.pub`) into the GitHub
-repo's Actions secrets (e.g. `DEPLOY_SSH_KEY`) for both the `backend`
-and `frontend` repos, or a shared org-level secret if your GitHub plan
-supports it. Never store the private key anywhere else.
+Put the contents of `lactoledger_deploy.pub` in `terraform.tfvars` as
+`deploy_ssh_public_key` before the first `terraform apply`. cloud-init
+installs it as
+
+```
+restrict,command="sudo -n /usr/local/sbin/lactoledger-deploy" <key>
+```
+
+so that key can only run the deploy script (no shell, no forwarding, no
+docker group, no other sudo). Keep the private key outside the repo; if
+you automate deploys, store it only as a CI secret.
+
+For a VM that already exists (cloud-init does not re-run), add the same
+line to `/home/deploy/.ssh/authorized_keys` as the admin user, and the
+sudoers rule `deploy ALL=(root) NOPASSWD: /usr/local/sbin/lactoledger-deploy ""`
+in `/etc/sudoers.d/lactoledger-deploy` (mode 0440, check with
+`sudo visudo -cf`).
 
 ## 5. Temporary deploy SSH rule (per ADR-003)
 
@@ -147,31 +151,75 @@ az ad sp create-for-rbac \
 Store the JSON output as a GitHub secret (e.g. `AZURE_CREDENTIALS`).
 Never paste real output from this command into chat or a commit.
 
-## 6. Starting the application stack
+## 6. Deploying and operating the stack
 
-Once a real backend image exists (pushed to GHCR by CI), replace the
-placeholder in `/opt/lactoledger/docker-compose.yml`:
+All deploys go through one script on the VM, `lactoledger-deploy`,
+reached only by the restricted deploy key (§4). On **your machine**, in
+a private folder outside the repo, you keep: `backend.env` and `db.env`
+(from `stack/*.env.example`; generate every secret with `openssl`, never
+reuse or paste real values anywhere), `ghcr-user` and `ghcr-token` (a
+GHCR read-only token), and `release.env`:
 
-```bash
-sudo nano /opt/lactoledger/docker-compose.yml
-# replace: image: "REPLACE_WITH_ghcr.io/lactoledger/backend:TAG"
+```
+ACTION=deploy
+BACKEND_TAG=<40-char git sha of the backend image>
+FRONTEND_TAG=<40-char git sha of the frontend image>
 ```
 
-Then:
+Save the env files with LF line endings (not CRLF). Run the tar | ssh
+command in Git Bash; Windows PowerShell can corrupt binary pipes. Send
+them as a tar stream (no paths, regular files only):
 
 ```bash
-cd /opt/lactoledger
-sudo docker compose up -d
-sudo docker compose ps
+tar -cf - release.env backend.env db.env ghcr-user ghcr-token \
+  | ssh -i ~/.ssh/lactoledger_deploy deploy@<public_ip_address>
 ```
 
-Check health:
+The last output line is `RESULT=deployed|rolled-back|failed|status`.
+`ACTION=status` (only `release.env` needed) shows the releases and
+container state; `ACTION=rollback` switches back to the previous release.
+Rules the script enforces: the database credentials in `backend.env` and
+`db.env` must match, `MAX_BODY_BYTES` must be at least `PROOF_MAX_BYTES`
++ 65536, and `db.env` and the four encryption keys must be identical to
+the current release (changing them would make existing data unreadable).
+
+Before a deploy or rollback over an existing release it takes a
+`mysqldump` into `/opt/lactoledger/backups` (root only, newest 3 kept);
+if the dump fails the deploy is aborted. If the new release fails its
+health checks the previous release is brought back automatically (on a
+first deploy, backend and web are stopped). **The database is never
+restored automatically and volumes are never removed**: that would
+discard Ledger entries made since the dump.
+
+Check health from outside (drop `-k` once Caddy has a valid cert):
 
 ```bash
-curl -k https://lactoledger-project.duckdns.org/api/actuator/health
+curl -k https://lactoledger-project.duckdns.org/api/v1/health
 ```
 
-(Once Caddy has a valid cert, drop `-k`.)
+**Rollback does not roll back the schema.** Flyway is forward-only, so
+the previous image may not work against a newer schema (ADR-005).
+
+**Manual database restore: read this first.** Restoring a dump replaces
+the database with its state at dump time and destroys every Ledger entry
+written since. Only do it deliberately, with the backend stopped, after
+copying the current state elsewhere if you can:
+
+```bash
+sudo -i    # releases/ is root-only
+cd /opt/lactoledger/releases/current
+docker compose --env-file compose.env stop backend web
+gunzip -c /opt/lactoledger/backups/<dump>.sql.gz | docker compose \
+  --env-file compose.env exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -u root'
+docker compose --env-file compose.env start backend web
+exit
+```
+
+Dumps do **not** include Proof of Payment files (`/opt/lactoledger/proofs/`
+must be copied separately, ADR-004) and contain Ledger data in
+**plaintext**; only the application-encrypted columns stay protected.
+They sit on the same disk as the database, so they do not protect
+against losing the VM. Treat them as sensitive.
 
 ## 7. T4 memory soak test (the gate for the whole VM-size decision)
 
@@ -179,7 +227,7 @@ Before trusting this VM for a viva demo, run it under light load for at
 least an hour and watch memory behavior:
 
 ```bash
-# on the VM
+# on the VM, as the admin user
 free -h
 sudo docker stats --no-stream
 watch -n 5 'free -h; echo; sudo docker stats --no-stream'
@@ -189,8 +237,12 @@ watch -n 5 'free -h; echo; sudo docker stats --no-stream'
 - Is swap usage climbing steadily (bad — a slow leak) or stable
   (acceptable)?
 - Does any container get OOM-killed? Check with:
-  `sudo docker inspect <container> --format='{{.State.OOMKilled}}'`
-- Does the app stay responsive, even if slower than you'd like?
+  `sudo docker inspect -f '{{.Name}} {{.State.OOMKilled}}' $(sudo docker ps -aq --filter label=com.docker.compose.project=lactoledger)`
+- Does `/api/v1/health` stay responsive, even if slower than you'd like?
+
+Run `stack/local-test.sh <backend-image> <frontend-image>` on your own
+machine first; it uses throwaway secrets and checks health, headers and
+OOM status, but it cannot reproduce the 1 GiB VM.
 
 **If this test fails** (containers crash, swap thrashes badly, the app
 becomes unusable): edit `terraform/variables.tf`, change `vm_size` to

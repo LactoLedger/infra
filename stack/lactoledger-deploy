@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# lactoledger-deploy: installed at /usr/local/sbin, run as root through
+# `sudo -n /usr/local/sbin/lactoledger-deploy` (SSH forced command, no args).
+# stdin: a tar stream (max 1 MiB) with regular files only, no paths:
+#   release.env backend.env db.env ghcr-user ghcr-token
+# Input is parsed, never sourced. Secrets are never printed.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 077
+
+BASE=/opt/lactoledger
+SRC=$BASE/stack
+STACK_ENV=$BASE/stack.env
+RELS=$BASE/releases
+BAK=$BASE/backups
+MAX_TAR=1048576
+HEALTH_URL=http://backend:8080/api/v1/health
+
+RESULT=failed
+TMP=""
+log() { printf '[deploy] %s\n' "$*"; }
+die() { printf '[deploy] ERROR: %s\n' "$*"; exit 1; }
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  if [ -n "$TMP" ]; then rm -rf -- "$TMP"; fi
+  printf 'RESULT=%s\n' "$RESULT"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+
+[ "$(id -u)" -eq 0 ] || die "must run as root"
+[ "$#" -eq 0 ] || die "no arguments accepted"
+exec 9>/run/lactoledger-deploy.lock
+flock -n 9 || die "another deploy is running"
+
+TMP=$(mktemp -d /run/lactoledger-deploy.XXXXXX)
+mkdir -m 700 "$TMP/in"
+
+# ---------- read and validate the tar stream ----------
+head -c $((MAX_TAR + 1)) > "$TMP/in.tar"
+exec 0</dev/null
+size=$(stat -c %s "$TMP/in.tar")
+[ "$size" -gt 0 ] || die "empty input"
+[ "$size" -le "$MAX_TAR" ] || die "input larger than $MAX_TAR bytes"
+
+is_allowed() {
+  case "$1" in release.env | backend.env | db.env | ghcr-user | ghcr-token) return 0 ;; esac
+  return 1
+}
+tar -tf "$TMP/in.tar" > "$TMP/names" || die "unreadable tar"
+tar -tvf "$TMP/in.tar" > "$TMP/types" || die "unreadable tar"
+[ "$(wc -l < "$TMP/names")" -eq "$(wc -l < "$TMP/types")" ] || die "unexpected tar listing"
+[ -z "$(sort "$TMP/names" | uniq -d)" ] || die "duplicate tar members"
+while IFS= read -r line; do
+  [ "${line:0:1}" = "-" ] || die "only regular files are allowed"
+done < "$TMP/types"
+have_release=0
+while IFS= read -r name; do
+  is_allowed "$name" || die "unexpected tar member"
+  if [ "$name" = release.env ]; then have_release=1; fi
+done < "$TMP/names"
+[ "$have_release" -eq 1 ] || die "release.env missing"
+tar -xf "$TMP/in.tar" -C "$TMP/in" --no-same-owner --no-same-permissions
+chmod 600 "$TMP"/in/*
+rm -f "$TMP/in.tar"
+
+# ---------- strict parsers (no source, no eval) ----------
+declare -A SE BE DBE CBE
+load_env() { # file arrayname; single-quoted values are unwrapped
+  local file=$1 k v line
+  local -n _a=$2
+  local re='^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
+  _a=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in '' | '#'*) continue ;; esac
+    [[ $line =~ $re ]] || die "$(basename "$file"): malformed line"
+    k=${BASH_REMATCH[1]}
+    v=${BASH_REMATCH[2]}
+    case "$v" in
+      *$'\r'*) die "$k: carriage return in value" ;;
+      \'*\') v=${v:1:${#v}-2}; case "$v" in *\'*) die "$k: quote inside value" ;; esac ;;
+      *'$'*) die "$k: contains \$, single-quote the value" ;;
+      *[[:space:]]* | *'#'* | *'"'* | *"'"*) die "$k: unsupported characters or quoting" ;;
+    esac
+    [ -z "${_a[$k]+x}" ] || die "$k: duplicate key"
+    _a[$k]=$v
+  done < "$file"
+}
+req() { # arrayname keys...
+  local -n _r=$1
+  shift
+  local k
+  for k in "$@"; do
+    [ -n "${_r[$k]:-}" ] || die "missing or empty $k"
+    case "${_r[$k]}" in *CHANGE_ME*) die "$k is still a placeholder" ;; esac
+  done
+}
+num() { [[ ${1:-x} =~ ^[0-9]{1,12}$ ]] || die "$2 must be a number"; }
+
+ACTION="" BACKEND_TAG="" FRONTEND_TAG=""
+re='^(ACTION|BACKEND_TAG|FRONTEND_TAG)=([A-Za-z0-9]+)$'
+while IFS= read -r line || [ -n "$line" ]; do
+  [ -n "$line" ] || continue
+  [[ $line =~ $re ]] || die "release.env: invalid line"
+  case "${BASH_REMATCH[1]}" in
+    ACTION) [ -z "$ACTION" ] || die "duplicate ACTION"; ACTION=${BASH_REMATCH[2]} ;;
+    BACKEND_TAG) [ -z "$BACKEND_TAG" ] || die "duplicate BACKEND_TAG"; BACKEND_TAG=${BASH_REMATCH[2]} ;;
+    FRONTEND_TAG) [ -z "$FRONTEND_TAG" ] || die "duplicate FRONTEND_TAG"; FRONTEND_TAG=${BASH_REMATCH[2]} ;;
+  esac
+done < "$TMP/in/release.env"
+case "$ACTION" in deploy | rollback | status) ;; *) die "ACTION must be deploy, rollback or status" ;; esac
+
+# ---------- stack.env (root-owned, trusted but still validated) ----------
+[ -f "$STACK_ENV" ] && [ ! -L "$STACK_ENV" ] || die "$STACK_ENV missing"
+[ "$(stat -c %u "$STACK_ENV")" -eq 0 ] || die "$STACK_ENV must be root-owned"
+if ((8#$(stat -c %a "$STACK_ENV") & 8#022)); then die "$STACK_ENV must not be group/other writable"; fi
+load_env "$STACK_ENV" SE
+req SE SITE_ADDRESS PUBLIC_ORIGIN HSTS_MAX_AGE_SECONDS MAX_BODY_BYTES IMAGE_PREFIX
+[[ ${SE[SITE_ADDRESS]} =~ ^[A-Za-z0-9./:_-]+$ ]] || die "bad SITE_ADDRESS"
+[[ ${SE[PUBLIC_ORIGIN]} =~ ^https?://[A-Za-z0-9.:-]+$ ]] || die "bad PUBLIC_ORIGIN"
+[[ ${SE[IMAGE_PREFIX]} =~ ^[a-z0-9][a-z0-9./_-]*[a-z0-9]$ ]] || die "bad IMAGE_PREFIX"
+num "${SE[HSTS_MAX_AGE_SECONDS]}" HSTS_MAX_AGE_SECONDS
+num "${SE[MAX_BODY_BYTES]}" MAX_BODY_BYTES
+for k in HTTP_PORT HTTPS_PORT; do if [ -n "${SE[$k]:-}" ]; then num "${SE[$k]}" "$k"; fi; done
+IMG_B=${SE[IMAGE_PREFIX]}/lactoledger-backend
+IMG_F=${SE[IMAGE_PREFIX]}/lactoledger-frontend
+
+# ---------- helpers ----------
+compose() { # dir args...
+  local d=$1
+  shift
+  docker compose -p lactoledger --project-directory "$d" --env-file "$d/compose.env" -f "$d/docker-compose.yml" "$@"
+}
+rel_var() { sed -n "s/^$2=//p" "$1/compose.env" | head -n 1; }
+set_link() { ln -sfn "$2" "$RELS/$1.new" && mv -T "$RELS/$1.new" "$RELS/$1"; }
+resolve() { if [ -L "$RELS/$1" ]; then readlink -f "$RELS/$1"; fi; }
+
+dump_db() { # dir of the release whose containers are running
+  local out tmpf
+  install -d -m 0700 "$BAK"
+  out="$BAK/lactoledger-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
+  tmpf="$out.partial"
+  log "dumping database (password stays inside the container)"
+  if ! compose "$1" exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump --single-transaction --quick -u root --databases lactoledger' < /dev/null | gzip -c > "$tmpf"; then
+    rm -f -- "$tmpf"
+    return 1
+  fi
+  if ! gzip -t "$tmpf" || ! zcat "$tmpf" | tail -n 1 | grep -q 'Dump completed'; then
+    rm -f -- "$tmpf"
+    return 1
+  fi
+  mv -- "$tmpf" "$out"
+  chmod 600 "$out"
+  # keep the 3 newest
+  find "$BAK" -maxdepth 1 -name 'lactoledger-*.sql.gz' -printf '%T@ %p\n' | sort -rn | tail -n +4 | cut -d' ' -f2- | while IFS= read -r f; do rm -f -- "$f"; done
+  log "backup written: $out"
+}
+
+activate() { # dir; 0 only when compose is healthy AND the API answers from the web container
+  local i
+  compose "$1" up -d --wait --wait-timeout 600 --pull missing --remove-orphans || return 1
+  for i in 1 2 3 4 5 6; do
+    if compose "$1" exec -T web wget -q -T 5 -O /dev/null "$HEALTH_URL" < /dev/null; then return 0; fi
+    sleep 5
+  done
+  return 1
+}
+
+# Bring the old release back. NEVER touches the database or volumes.
+recover() { # old_dir new_dir
+  if [ -n "$1" ]; then
+    log "restoring the previous release"
+    if activate "$1"; then log "previous release restored"; else log "WARNING: previous release could NOT be restored; inspect with docker compose"; fi
+  else
+    log "first deploy failed: stopping backend and web (mysql and its volume are left alone)"
+    compose "$2" stop backend web || true
+  fi
+}
+
+finish_release() { # new_dir old_dir
+  local keep d img
+  set_link current "$1"
+  if [ -n "$2" ]; then set_link previous "$2"; fi
+  keep="$(resolve current) $(resolve previous)"
+  while IFS= read -r d; do
+    case " $keep " in *" $d "*) ;; *) rm -rf -- "$d" ;; esac
+  done < <(find "$RELS" -mindepth 1 -maxdepth 1 -type d -print)
+  local keepimg=" "
+  for d in $keep; do keepimg="$keepimg$(rel_var "$d" BACKEND_IMAGE) $(rel_var "$d" FRONTEND_IMAGE) "; done
+  while IFS= read -r img; do
+    case "$img" in "$IMG_B:"* | "$IMG_F:"*) case "$keepimg" in *" $img "*) ;; *) docker image rm "$img" > /dev/null 2>&1 || true ;; esac ;; esac
+  done < <(docker image ls --format '{{.Repository}}:{{.Tag}}')
+}
+
+install -d -m 0700 "$RELS"
+CUR=$(resolve current)
+PREV=$(resolve previous)
+
+# ---------- status ----------
+if [ "$ACTION" = status ]; then
+  if [ -n "$CUR" ]; then
+    log "current:  $(basename "$CUR")"
+    if [ -n "$PREV" ]; then log "previous: $(basename "$PREV")"; fi
+    compose "$CUR" ps || true
+  else
+    log "no release deployed yet"
+  fi
+  RESULT=status
+  exit 0
+fi
+
+# ---------- rollback ----------
+if [ "$ACTION" = rollback ]; then
+  [ -n "$CUR" ] && [ -n "$PREV" ] || die "no previous release to roll back to"
+  for v in BACKEND_IMAGE FRONTEND_IMAGE; do
+    docker image inspect "$(rel_var "$PREV" "$v")" > /dev/null 2>&1 || die "previous release image is missing locally"
+  done
+  dump_db "$CUR" || die "database dump failed; rollback aborted"
+  log "note: Flyway is forward-only; the database schema is NOT rolled back"
+  if activate "$PREV"; then
+    finish_release "$PREV" "$CUR"
+    RESULT=rolled-back
+    log "rolled back to $(basename "$PREV")"
+    exit 0
+  fi
+  recover "$CUR" ""
+  die "rollback failed"
+fi
+
+# ---------- deploy: validate ----------
+[[ $BACKEND_TAG =~ ^[0-9a-f]{40}$ ]] || die "BACKEND_TAG must be 40 lowercase hex characters"
+[[ $FRONTEND_TAG =~ ^[0-9a-f]{40}$ ]] || die "FRONTEND_TAG must be 40 lowercase hex characters"
+for f in backend.env db.env ghcr-user ghcr-token; do [ -f "$TMP/in/$f" ] || die "$f missing from input"; done
+[ -f "$SRC/docker-compose.yml" ] && [ -f "$SRC/Caddyfile" ] || die "$SRC is incomplete"
+
+load_env "$TMP/in/backend.env" BE
+load_env "$TMP/in/db.env" DBE
+keys=(BANK_ACCOUNT_ENCRYPTION_KEY PII_ENCRYPTION_KEY PII_BLIND_INDEX_KEY PROOF_ENCRYPTION_KEY)
+need=(DB_USERNAME DB_PASSWORD JWT_SECRET TEXTIT_API_KEY PRICING_BASE_RATE_PER_LITER "${keys[@]}")
+for t in 0 1 2 3; do for n in FAT SNF; do need+=("PRICING_${n}_TIER_${t}_MIN" "PRICING_${n}_TIER_${t}_MULTIPLIER"); done; done
+req BE "${need[@]}"
+req DBE MYSQL_ROOT_PASSWORD MYSQL_DATABASE MYSQL_USER MYSQL_PASSWORD
+for k in DB_URL PROOF_STORAGE_DIR SERVER_PORT CORS_ORIGIN HSTS_MAX_AGE_SECONDS JAVA_TOOL_OPTIONS; do
+  [ -z "${BE[$k]+x}" ] || die "$k must not be set in backend.env (compose is its single source)"
+done
+for k in JWT_EXPIRY_MINUTES PROOF_MAX_BYTES BOOTSTRAP_CENTER_NAME BOOTSTRAP_CENTER_REGION BOOTSTRAP_ADMIN_USERNAME BOOTSTRAP_ADMIN_PASSWORD_HASH; do
+  if [ -n "${BE[$k]+x}" ] && [ -z "${BE[$k]}" ]; then die "$k is blank: omit it instead"; fi
+done
+nb=0
+for k in BOOTSTRAP_CENTER_NAME BOOTSTRAP_CENTER_REGION BOOTSTRAP_ADMIN_USERNAME BOOTSTRAP_ADMIN_PASSWORD_HASH; do
+  if [ -n "${BE[$k]:-}" ]; then nb=$((nb + 1)); fi
+done
+{ [ "$nb" -eq 0 ] || [ "$nb" -eq 4 ]; } || die "BOOTSTRAP_* must be all four or none"
+if [ "$nb" -eq 4 ]; then
+  re='^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$'
+  [[ ${BE[BOOTSTRAP_ADMIN_PASSWORD_HASH]} =~ $re ]] || die "BOOTSTRAP_ADMIN_PASSWORD_HASH is not a BCrypt hash"
+fi
+[ "${#BE[JWT_SECRET]}" -ge 32 ] || die "JWT_SECRET must be at least 32 bytes"
+declare -A seen=()
+for k in "${keys[@]}"; do
+  v=${BE[$k]}
+  [[ $v =~ ^[A-Za-z0-9+/]{43}=$ ]] || die "$k must be base64 of 32 bytes"
+  n=$(printf %s "$v" | base64 -d 2> /dev/null | wc -c || true)
+  [ "$n" -eq 32 ] || die "$k must decode to exactly 32 bytes"
+  [ -z "${seen[$v]+x}" ] || die "encryption keys must all be different"
+  seen[$v]=1
+done
+[ "${BE[DB_USERNAME]}" = "${DBE[MYSQL_USER]}" ] || die "DB_USERNAME differs from MYSQL_USER"
+[ "${BE[DB_PASSWORD]}" = "${DBE[MYSQL_PASSWORD]}" ] || die "DB_PASSWORD differs from MYSQL_PASSWORD"
+[ "${DBE[MYSQL_DATABASE]}" = lactoledger ] || die "MYSQL_DATABASE must be lactoledger"
+pmax=${BE[PROOF_MAX_BYTES]:-5242880}
+num "$pmax" PROOF_MAX_BYTES
+((10#${SE[MAX_BODY_BYTES]} >= 10#$pmax + 65536)) || die "MAX_BODY_BYTES must be >= PROOF_MAX_BYTES + 65536"
+user=$(< "$TMP/in/ghcr-user")
+[[ $user =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || die "invalid ghcr-user"
+[ "$(stat -c %s "$TMP/in/ghcr-token")" -le 512 ] || die "ghcr-token too large"
+
+if [ -n "$CUR" ]; then
+  cmp -s "$TMP/in/db.env" "$CUR/db.env" || die "db.env differs from the current release; refusing"
+  load_env "$CUR/backend.env" CBE
+  for k in "${keys[@]}"; do
+    [ "${BE[$k]}" = "${CBE[$k]:-}" ] || die "$k differs from the current release; refusing (data would become unreadable)"
+  done
+fi
+
+# ---------- pull images with a temporary docker config ----------
+BACKEND_IMAGE=$IMG_B:$BACKEND_TAG
+FRONTEND_IMAGE=$IMG_F:$FRONTEND_TAG
+mkdir -m 700 "$TMP/docker"
+pull_ok=0
+if DOCKER_CONFIG="$TMP/docker" docker login ghcr.io -u "$user" --password-stdin < "$TMP/in/ghcr-token" > /dev/null \
+  && DOCKER_CONFIG="$TMP/docker" docker pull "$BACKEND_IMAGE" \
+  && DOCKER_CONFIG="$TMP/docker" docker pull "$FRONTEND_IMAGE"; then pull_ok=1; fi
+rm -rf -- "$TMP/docker"
+[ "$pull_ok" -eq 1 ] || die "login or pull failed"
+
+# ---------- backup, then create the release ----------
+if [ -n "$CUR" ]; then dump_db "$CUR" || die "database dump failed; deploy aborted"; fi
+
+NEW="$RELS/$(date -u +%Y%m%dT%H%M%SZ)-${BACKEND_TAG:0:7}-${FRONTEND_TAG:0:7}"
+install -d -m 0700 "$NEW"
+install -m 0644 "$SRC/docker-compose.yml" "$NEW/docker-compose.yml"
+install -m 0644 "$SRC/Caddyfile" "$NEW/Caddyfile"
+install -m 0600 "$TMP/in/backend.env" "$NEW/backend.env"
+install -m 0600 "$TMP/in/db.env" "$NEW/db.env"
+{
+  printf 'ENV_DIR=%s\nBACKEND_IMAGE=%s\nFRONTEND_IMAGE=%s\n' "$NEW" "$BACKEND_IMAGE" "$FRONTEND_IMAGE"
+  for k in SITE_ADDRESS PUBLIC_ORIGIN HSTS_MAX_AGE_SECONDS MAX_BODY_BYTES HTTP_PORT HTTPS_PORT; do
+    if [ -n "${SE[$k]:-}" ]; then printf '%s=%s\n' "$k" "${SE[$k]}"; fi
+  done
+} > "$NEW/compose.env"
+printf 'BACKEND_TAG=%s\nFRONTEND_TAG=%s\n' "$BACKEND_TAG" "$FRONTEND_TAG" > "$NEW/release.env"
+
+log "starting release $(basename "$NEW")"
+if activate "$NEW"; then
+  old=$CUR
+  if [ -n "$CUR" ] && cmp -s "$CUR/release.env" "$NEW/release.env"; then old=""; fi
+  finish_release "$NEW" "$old"
+  RESULT=deployed
+  log "deployed $(basename "$NEW")"
+  exit 0
+fi
+log "new release failed; inspect container logs on the VM"
+recover "$CUR" "$NEW"
+rm -rf -- "$NEW"
+die "deploy failed (database left untouched; a pre-deploy dump is in $BAK if one was taken)"

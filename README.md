@@ -75,11 +75,20 @@ infra/
 │   ├── outputs.tf                     # public IP, SSH command, hostname
 │   ├── terraform.tfvars.example       # copy to terraform.tfvars and fill in
 │   └── .gitignore                     # excludes state, tfvars, plan files
+├── stack/                             # what runs on the VM (embedded into cloud-init)
+│   ├── docker-compose.yml             # mysql + backend + web
+│   ├── Caddyfile                      # web tier config (imports the image's snippet)
+│   ├── lactoledger-deploy             # root-only deploy script, run via the restricted deploy key
+│   ├── local-test.sh                  # local smoke test with throwaway secrets
+│   ├── *.env.example                  # stack, backend and db settings (real *.env are ignored)
+│   └── .gitignore
+├── .gitattributes                     # LF line endings for stack/, *.sh, *.tftpl
 └── docs/
     ├── ADR-001-hosting-provider-change.md
     ├── ADR-002-single-vm-self-hosted-mysql.md
     ├── ADR-003-cicd-github-actions.md
     ├── ADR-004-proof-of-payment-local-disk.md
+    ├── ADR-005-deploy-mechanism-and-stack-security.md
     └── RUNBOOK.md                      # operational procedures
 ```
 
