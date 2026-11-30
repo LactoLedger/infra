@@ -97,9 +97,8 @@ variable "github_actions_deploy_cidr_placeholder" {
     Reserved. The GitHub Actions deploy workflow manages its OWN
     temporary NSG rule via the Azure CLI (add before deploy, remove
     after) rather than a static Terraform-managed rule, because the
-    runner's IP is different on every run. See
-    ../github-actions/deploy.yml.example and docs/RUNBOOK.md
-    ("Temporary deploy SSH rule") for the exact az commands. This
+    runner's IP is different on every run. See docs/RUNBOOK.md
+    (section 5, "Temporary deploy SSH rule") for the exact az commands. This
     variable exists only so the design decision is documented next to
     the other network variables; it is not consumed by any resource.
   EOT
@@ -121,6 +120,33 @@ variable "ssh_public_key" {
   description = "Public SSH key (OpenSSH format, e.g. contents of id_ed25519.pub) for the provisioning admin user. NEVER put a private key here."
   type        = string
   # No default: must be supplied explicitly in terraform.tfvars.
+}
+
+variable "deploy_ssh_public_key" {
+  description = <<-EOT
+    Public SSH key (OpenSSH, one line) for the restricted 'deploy' user.
+    Generate the keypair on YOUR machine (docs/RUNBOOK.md section 4); the
+    private key never goes in Terraform. cloud-init installs it as
+    `restrict,command="sudo -n /usr/local/sbin/lactoledger-deploy" <key>`.
+  EOT
+  type        = string
+  # No default: a missing key must fail loudly.
+
+  validation {
+    condition     = can(regex("^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) [A-Za-z0-9+/]+={0,3}( [A-Za-z0-9@._-]+)?$", var.deploy_ssh_public_key))
+    error_message = "deploy_ssh_public_key must be a single-line OpenSSH public key (ssh-ed25519, ecdsa-sha2-* or ssh-rsa), optionally followed by a plain comment."
+  }
+}
+
+variable "image_prefix" {
+  description = "Registry path prefix for the app images. Images are <prefix>/lactoledger-backend:<sha> and <prefix>/lactoledger-frontend:<sha>."
+  type        = string
+  default     = "ghcr.io/lactoledger"
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9./_-]*[a-z0-9]$", var.image_prefix))
+    error_message = "image_prefix must be lowercase, without a trailing slash (e.g. ghcr.io/lactoledger)."
+  }
 }
 
 variable "admin_username" {
