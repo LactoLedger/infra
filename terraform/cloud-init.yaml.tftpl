@@ -1,14 +1,14 @@
 #cloud-config
 # LactoLedger Infra — cloud-init provisioning
 #
-# This runs ONCE on first boot. It intentionally does NOT contain any
-# secrets (DB passwords, JWT secret, Notify.lk keys) — per project
-# instructions §5 ("Secrets ... come only from environment variables.
-# Never hardcode or commit them"). It creates the *empty, permissioned*
-# structure for secrets to be filled in by hand over SSH afterwards.
+# Runs ONCE on first boot. It contains NO secrets. Secrets (backend.env,
+# db.env, GHCR credentials) are created on the owner's machine and streamed
+# to /usr/local/sbin/lactoledger-deploy over the restricted deploy SSH key
+# (docs/RUNBOOK.md §3, §4, §6). Nothing secret is written to this VM by
+# Terraform or cloud-init.
 #
-# Templated by Terraform (vm.tf) — variables like ${swap_size_mb} are
-# substituted at `terraform apply` time, not at boot time.
+# Templated by Terraform (vm.tf): dollar-brace placeholders are substituted
+# at `terraform apply` time. The *_b64 values are the files in ../stack/.
 
 package_update: true
 package_upgrade: true
@@ -24,47 +24,22 @@ packages:
 # ---------------------------------------------------------------------
 # Users
 # ---------------------------------------------------------------------
-# BUGFIX (found during first real deploy, 2026-10-03): cloud-init's
-# `users:` module, once present at all, REPLACES the datasource's
-# default user-creation behavior unless the literal string "default" is
-# included as one of the list entries. Azure's admin_username/
-# admin_ssh_key (set on azurerm_linux_virtual_machine in vm.tf) is
-# provisioned through that same default-user mechanism — so an earlier
-# version of this file, which listed only `deploy` here, silently
-# prevented the `azureuser` admin account from being created at all.
-# Symptom observed: VM boots, cloud-init reports `status: done`, SSH as
-# azureuser fails with "Permission denied (publickey)" with no further
-# detail, and `/home/azureuser` does not exist. Confirmed and worked
-# around live via `az vm run-command` (manually creating the account);
-# this fix makes that workaround unnecessary on a fresh deploy.
+# "default" must stay in this list: once `users:` is present it replaces
+# the datasource's default-user creation (Azure admin_username/admin_ssh_key)
+# unless "default" is listed (found in the first real deploy, 2026-10-03).
 #
-# Two users are provisioned here, per C8 (least privilege):
-#   - `default` — the admin_username/admin_ssh_key account
-#     (azureuser), via Azure's normal provisioning, now correctly left
-#     enabled by including this entry.
-#   - `deploy`: a restricted user for the GitHub Actions deploy pipeline,
-#     limited to what it needs (docker group, no sudo) so a compromised
-#     deploy key cannot become root.
+# `deploy` has no groups (NOT in the docker group), a locked password and no
+# general sudo. Its only key is installed below with `restrict,command=...`,
+# so it can do exactly one thing: run lactoledger-deploy through a sudoers
+# rule that allows that script with no arguments.
 users:
   - default
   - name: deploy
-    groups: [docker]
     shell: /bin/bash
     sudo: false
     lock_passwd: true
-    ssh_authorized_keys:
-      # Placeholder: the deploy keypair is generated during CI/CD setup
-      # (docs/RUNBOOK.md, "GitHub Actions deploy key"), NOT during
-      # `terraform apply`, because it does not exist yet at infra-creation
-      # time. Replace this line by editing /home/deploy/.ssh/authorized_keys
-      # over SSH as the admin user once the deploy key is generated, OR
-      # re-run cloud-init variables via a `terraform taint`+`apply` cycle.
-      - "REPLACE_WITH_DEPLOY_PUBLIC_KEY_AFTER_CI_SETUP"
 
 write_files:
-  # ---------------------------------------------------------------------
-  # Timezone (D4: UTC)
-  # ---------------------------------------------------------------------
   - path: /etc/timezone
     content: |
       ${timezone}
@@ -72,200 +47,65 @@ write_files:
     permissions: "0644"
 
   # ---------------------------------------------------------------------
-  # Secrets template — real values filled in BY HAND over SSH, never by
-  # Terraform, never committed. chmod 600, root-owned (project §5).
+  # Stack files (from ../stack/, base64 to keep them byte-exact)
   # ---------------------------------------------------------------------
-  - path: /opt/lactoledger/.env
-    owner: root:root
-    permissions: "0600"
-    content: |
-      # LactoLedger runtime secrets — fill in over SSH, then:
-      #   sudo systemctl restart docker-compose@lactoledger
-      # NEVER commit this file. NEVER paste real values into chat, a PR,
-      # or an issue.
-
-      # --- Database ---
-      MYSQL_ROOT_PASSWORD=CHANGE_ME
-      MYSQL_DATABASE=lactoledger
-      MYSQL_USER=lactoledger_app
-      MYSQL_PASSWORD=CHANGE_ME
-      DB_URL=jdbc:mysql://mysql:3306/lactoledger
-
-      # --- Auth (JWT) ---
-      # Expiry length is TBD-06 (SRS Appendix G) — left as a config seam,
-      # not hardcoded, so the open question can be resolved later without
-      # a code change.
-      JWT_SECRET=CHANGE_ME_TO_A_LONG_RANDOM_VALUE
-      JWT_EXPIRY_MINUTES=CHANGE_ME
-
-      # --- Notify.lk (async SMS Receipt dispatch) ---
-      NOTIFYLK_USER_ID=CHANGE_ME
-      NOTIFYLK_API_KEY=CHANGE_ME
-      NOTIFYLK_SENDER_ID=CHANGE_ME
-
-      # --- CORS ---
-      # Single-origin design (D2 option (a)): frontend and backend share
-      # one hostname, backend under /api, so CORS should need no
-      # cross-origin allowance in production. Kept as an explicit env var
-      # anyway per project §5 ("CORS restricted to CORS_ORIGIN origins
-      # only") so the value is never silently wildcarded.
-      CORS_ORIGIN=https://${dns_hostname}
-
-      # --- Pricing (Rule 3 / KB §3) — illustrative until real DAPH data
-      # arrives (TBD-02/04). Never hardcoded in application code.
-      PRICING_BASE_RATE=CHANGE_ME
-      PRICING_TIER_CONFIG=CHANGE_ME
-
-  # ---------------------------------------------------------------------
-  # Proof of Payment file store (app-private, never web-served directly)
-  # ---------------------------------------------------------------------
-  - path: /opt/lactoledger/proofs/.keep
-    owner: root:root
-    permissions: "0700"
-    content: ""
-
-  # ---------------------------------------------------------------------
-  # Docker Compose stack
-  # ---------------------------------------------------------------------
-  - path: /opt/lactoledger/docker-compose.yml
+  - path: /opt/lactoledger/stack/docker-compose.yml
+    encoding: b64
+    content: ${stack_compose_b64}
     owner: root:root
     permissions: "0644"
-    content: |
-      # LactoLedger demo stack — single VM, per ADR-002.
-      # Memory limits are deliberate and load-bearing: this VM has only
-      # ~0.9 GiB usable RAM (Standard_B2ats_v2) plus ${swap_size_mb}MB
-      # swap. Without limits, MySQL and the JVM will both try to grow
-      # into whatever is available and starve each other or the OOM
-      # killer will intervene mid-transaction — unacceptable for a
-      # system with Ledger/Disbursement money-math invariants.
-      # These figures are starting points; the T4 memory-soak-test
-      # (docs/RUNBOOK.md) is what validates or revises them.
-
-      services:
-        mysql:
-          image: mysql:8.0
-          restart: unless-stopped
-          # NOT exposed to the host's public interfaces — only reachable
-          # on the internal Docker network by other services in this
-          # compose file. There is deliberately no "ports:" mapping to
-          # 0.0.0.0:3306 here.
-          env_file:
-            - .env
-          environment:
-            MYSQL_ROOT_PASSWORD: $${MYSQL_ROOT_PASSWORD}
-            MYSQL_DATABASE: $${MYSQL_DATABASE}
-            MYSQL_USER: $${MYSQL_USER}
-            MYSQL_PASSWORD: $${MYSQL_PASSWORD}
-          volumes:
-            - mysql-data:/var/lib/mysql
-          command:
-            # Tuned down from MySQL 8 defaults, which assume far more
-            # RAM than this VM has. Revisit after the T4 soak test.
-            - --innodb-buffer-pool-size=128M
-            - --max-connections=50
-            - --performance-schema=OFF
-          deploy:
-            resources:
-              limits:
-                memory: 300M
-          healthcheck:
-            test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
-            interval: 10s
-            timeout: 5s
-            retries: 10
-
-        # Placeholder service — replace `image:` with the real backend
-        # image once the GitHub Actions pipeline is publishing to GHCR
-        # (ghcr.io/lactoledger/backend:<tag>). Left as a clearly-marked
-        # seam rather than guessed at, since the image does not exist yet.
-        backend:
-          image: "REPLACE_WITH_ghcr.io/lactoledger/backend:TAG"
-          restart: unless-stopped
-          env_file:
-            - .env
-          environment:
-            SPRING_PROFILES_ACTIVE: production
-            SERVER_PORT: "${backend_internal_port}"
-            JAVA_TOOL_OPTIONS: "-Xmx256m -Xms128m"
-          volumes:
-            - /opt/lactoledger/proofs:/app/proofs:rw
-          depends_on:
-            mysql:
-              condition: service_healthy
-          deploy:
-            resources:
-              limits:
-                memory: 400M
-          healthcheck:
-            test: ["CMD", "wget", "-qO-", "http://localhost:${backend_internal_port}/actuator/health"]
-            interval: 15s
-            timeout: 5s
-            retries: 10
-
-        caddy:
-          image: caddy:2-alpine
-          restart: unless-stopped
-          ports:
-            - "80:80"
-            - "443:443"
-          volumes:
-            - /opt/lactoledger/Caddyfile:/etc/caddy/Caddyfile:ro
-            - /opt/lactoledger/frontend-dist:/srv/frontend:ro
-            - caddy-data:/data
-            - caddy-config:/config
-          depends_on:
-            - backend
-          deploy:
-            resources:
-              limits:
-                memory: 64M
-
-      volumes:
-        mysql-data:
-        caddy-data:
-        caddy-config:
-
-  # ---------------------------------------------------------------------
-  # Caddyfile — single hostname, /api split (D2 option (a), confirmed)
-  # ---------------------------------------------------------------------
-  - path: /opt/lactoledger/Caddyfile
+  - path: /opt/lactoledger/stack/Caddyfile
+    encoding: b64
+    content: ${stack_caddyfile_b64}
     owner: root:root
     permissions: "0644"
-    content: |
-      ${dns_hostname} {
-        encode gzip
-
-        # API traffic -> Spring Boot backend container
-        handle /api/* {
-          reverse_proxy backend:${backend_internal_port}
-        }
-
-        # Everything else -> static frontend build output
-        handle {
-          root * /srv/frontend
-          try_files {path} /index.html
-          file_server
-        }
-
-        header {
-          Strict-Transport-Security "max-age=31536000; includeSubDomains"
-          X-Content-Type-Options "nosniff"
-          X-Frame-Options "DENY"
-          Referrer-Policy "strict-origin-when-cross-origin"
-        }
-      }
-      # Caddy handles TLS 1.2+ and Let's Encrypt certificate issuance/
-      # renewal automatically for this hostname — no certbot, no manual
-      # renewal cron job. Satisfies REQ-NF-SEC-3.2 / PDPA.5.
-
-  - path: /opt/lactoledger/frontend-dist/.keep
+  - path: /opt/lactoledger/stack/stack.env.example
+    encoding: b64
+    content: ${stack_env_example_b64}
+    owner: root:root
+    permissions: "0644"
+  - path: /opt/lactoledger/stack/backend.env.example
+    encoding: b64
+    content: ${backend_env_example_b64}
+    owner: root:root
+    permissions: "0644"
+  - path: /opt/lactoledger/stack/db.env.example
+    encoding: b64
+    content: ${db_env_example_b64}
+    owner: root:root
+    permissions: "0644"
+  - path: /usr/local/sbin/lactoledger-deploy
+    encoding: b64
+    content: ${deploy_script_b64}
     owner: root:root
     permissions: "0755"
-    content: ""
 
-  # ---------------------------------------------------------------------
-  # sysctl: swappiness
-  # ---------------------------------------------------------------------
+  # Non-secret stack settings, read (never sourced) by lactoledger-deploy.
+  - path: /opt/lactoledger/stack.env
+    owner: root:root
+    permissions: "0644"
+    content: |
+      SITE_ADDRESS=${dns_hostname}
+      PUBLIC_ORIGIN=https://${dns_hostname}
+      HSTS_MAX_AGE_SECONDS=2592000
+      MAX_BODY_BYTES=12582912
+      IMAGE_PREFIX=${image_prefix}
+
+  # deploy may run ONLY this script, with no arguments.
+  - path: /etc/sudoers.d/lactoledger-deploy
+    owner: root:root
+    permissions: "0440"
+    content: |
+      deploy ALL=(root) NOPASSWD: /usr/local/sbin/lactoledger-deploy ""
+
+  # Restricted deploy key. `defer` writes it after the user exists.
+  - path: /home/deploy/.ssh/authorized_keys
+    defer: true
+    owner: deploy:deploy
+    permissions: "0600"
+    content: |
+      restrict,command="sudo -n /usr/local/sbin/lactoledger-deploy" ${deploy_ssh_public_key}
+
   - path: /etc/sysctl.d/60-lactoledger-swappiness.conf
     owner: root:root
     permissions: "0644"
@@ -273,9 +113,7 @@ write_files:
       vm.swappiness=${swappiness}
 
 runcmd:
-  # -----------------------------------------------------------------
   # 1. Swapfile (Option D: compensate for 1 GiB RAM on B2ats_v2)
-  # -----------------------------------------------------------------
   - fallocate -l ${swap_size_mb}M /swapfile
   - chmod 600 /swapfile
   - mkswap /swapfile
@@ -283,24 +121,17 @@ runcmd:
   - echo '/swapfile none swap sw 0 0' >> /etc/fstab
   - sysctl --system
 
-  # -----------------------------------------------------------------
   # 2. Timezone (D4: UTC)
-  # -----------------------------------------------------------------
   - timedatectl set-timezone ${timezone}
 
-  # -----------------------------------------------------------------
   # 3. Docker Engine + Compose plugin (official install script)
-  # -----------------------------------------------------------------
   - curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
   - sh /tmp/get-docker.sh
   - rm -f /tmp/get-docker.sh
   - systemctl enable docker
   - systemctl start docker
 
-  # -----------------------------------------------------------------
   # 4. UFW firewall — defense in depth alongside the Azure NSG.
-  #    Same posture as network.tf: 22/80/443 only, 3306 never.
-  # -----------------------------------------------------------------
   - ufw default deny incoming
   - ufw default allow outgoing
   - ufw allow 22/tcp
@@ -308,33 +139,34 @@ runcmd:
   - ufw allow 443/tcp
   - ufw --force enable
 
-  # -----------------------------------------------------------------
-  # 5. fail2ban for SSH (defense in depth; NSG already restricts to one
-  #    IP, but this also protects the temporary CI/CD deploy window
-  #    when the NSG rule is briefly opened to a GitHub-owned range).
-  # -----------------------------------------------------------------
+  # 5. fail2ban for SSH
   - systemctl enable fail2ban
   - systemctl start fail2ban
 
-  # -----------------------------------------------------------------
-  # 6. Lock down the Proof of Payment directory and secrets file again
-  #    explicitly (belt-and-braces after any package install that might
-  #    touch permissions).
-  # -----------------------------------------------------------------
-  - chmod 700 /opt/lactoledger/proofs
-  - chmod 600 /opt/lactoledger/.env
-  - chown -R root:root /opt/lactoledger
+  # 6. Sudoers sanity check. A broken sudoers file can lock out sudo for
+  #    everyone, so remove ours if it does not validate.
+  - |
+    if ! visudo -cf /etc/sudoers.d/lactoledger-deploy; then
+      rm -f /etc/sudoers.d/lactoledger-deploy
+      echo "sudoers entry invalid and removed" >&2
+    fi
 
-  # -----------------------------------------------------------------
-  # 7. Unattended security upgrades
-  # -----------------------------------------------------------------
+  # 7. Ownership and modes. proofs LAST: the recursive chown must not
+  #    override the backend UID/GID 10001 (ADR-004).
+  - chown -R root:root /opt/lactoledger
+  - chmod 0755 /opt/lactoledger /opt/lactoledger/stack
+  - install -d -m 0700 -o root -g root /opt/lactoledger/releases /opt/lactoledger/backups
+  - install -d -m 0700 -o deploy -g deploy /home/deploy/.ssh
+  - chown deploy:deploy /home/deploy/.ssh/authorized_keys
+  - chmod 0600 /home/deploy/.ssh/authorized_keys
+  - install -d -m 0700 -o 10001 -g 10001 /opt/lactoledger/proofs
+
+  # 8. Unattended security upgrades
   - dpkg-reconfigure -f noninteractive unattended-upgrades
 
 final_message: |
   LactoLedger VM provisioning complete after $UPTIME seconds.
-  NEXT STEPS (manual, by design — see docs/RUNBOOK.md):
-    1. SSH in as the admin user and fill in /opt/lactoledger/.env
-    2. Point the DuckDNS A record at this VM's static public IP
-    3. Generate and install the CI/CD deploy SSH key for the 'deploy' user
-    4. `docker compose -f /opt/lactoledger/docker-compose.yml up -d`
-       once a real backend image tag replaces the placeholder
+  NEXT STEPS (see docs/RUNBOOK.md):
+    1. Point the DuckDNS A record at this VM's static public IP
+    2. On YOUR machine, create backend.env, db.env, release.env and the
+       GHCR credential files, then stream them to the deploy key (§6)
